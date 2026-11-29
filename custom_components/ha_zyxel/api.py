@@ -370,26 +370,35 @@ def put_object(router: Any, oid: str, payload: dict[str, Any]) -> dict[str, Any]
 
     The modem hands out a fresh session key in each reply and rejects the old
     one with 403, so keep ``router.sessionkey`` in sync like the web UI does.
+    Where the key goes depends on the firmware, as for ``reboot_router``: the
+    NR7302 UI on 1.00(ACHA.6) puts it in the URL and sends no CSRFToken; older
+    firmware wants the header. Try the URL, then the header, then both again
+    after a new login. A 401/403 means the write was refused, so resending is safe.
     """
     with router.ha_zyxel_lock:
         _drop_kept_alive_connection(router)
         if not getattr(router, "sessionkey", None):
             authenticate(router)
-        for attempt in range(2):
+        for attempt in range(4):
             data = _encrypt_body(router, payload) if router.encryption_required else json.dumps(payload)
             headers = {
                 "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                 "X-Requested-With": "XMLHttpRequest",
-                "CSRFToken": str(router.sessionkey),
             }
+            url = f"{router.url}/cgi-bin/DAL?oid={oid}"
+            if attempt % 2 == 0:
+                url += f"&sessionkey={router.sessionkey}"
+            else:
+                headers["CSRFToken"] = str(router.sessionkey)
             params = dict(router.params)
             params["headers"] = {**params.get("headers", {}), **headers}
             with router.ha_zyxel_session.put(
-                f"{router.url}/cgi-bin/DAL?oid={oid}", data=data.encode("utf-8"), **params
+                url, data=data.encode("utf-8"), **params
             ) as response:
-                if response.status_code in (401, 403) and attempt == 0:
-                    router.sessionkey = None
-                    authenticate(router)
+                if response.status_code in (401, 403) and attempt < 3:
+                    if attempt == 1:
+                        router.sessionkey = None
+                        authenticate(router)
                     continue
                 response.raise_for_status()
                 reply = _decode(router, response.json())

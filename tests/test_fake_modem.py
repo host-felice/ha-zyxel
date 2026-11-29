@@ -50,6 +50,7 @@ class FakeModem:
         self.encodings: list[str | None] = []
         self.csrf_tokens: list[str | None] = []
         self.reboot_wants_header = False
+        self.put_wants_header = False  # 1.00(ACHA.6) wants the key in the URL
         self.slow: set[str] = set()
         self.trickle: set[str] = set()
         self.drip: set[str] = set()
@@ -164,6 +165,12 @@ class FakeModem:
             def do_PUT(self):
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 modem.hits.append("PUT " + self.path)
+                modem.csrf_tokens.append(self.headers.get("CSRFToken"))
+                if ("sessionkey=" in self.path) == modem.put_wants_header:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 return self._send({"result": "ZCFG_SUCCESS"})
 
             def do_POST(self):
@@ -523,6 +530,29 @@ def test_reboot_falls_back_to_the_header(api, modem):
     assert reboots == ["/cgi-bin/Reboot?sessionkey=k1", "/cgi-bin/Reboot"]
     assert modem.csrf_tokens[-1] == "k1"
     assert router.sessionkey is None
+
+
+def test_write_puts_the_key_in_the_url_first(api, modem):
+    # Captured from the NR7302 web UI on 1.00(ACHA.6): key in the URL, no CSRFToken.
+    router = api.create_router(modem.url, "admin", "pw")
+    api.fetch_status(router)
+    api.put_object(router, "wlan", {"Index": 1, "wlEnable": False})
+    puts = [hit for hit in modem.hits if hit.startswith("PUT ")]
+    assert puts == ["PUT /cgi-bin/DAL?oid=wlan&sessionkey=k1"]
+    assert modem.csrf_tokens[-1] is None
+    api.close_router(router)
+
+
+def test_write_falls_back_to_the_header(api, modem):
+    router = api.create_router(modem.url, "admin", "pw")
+    api.fetch_status(router)
+    modem.put_wants_header = True
+    api.put_object(router, "wlan", {"Index": 1, "wlEnable": False})
+    puts = [hit for hit in modem.hits if hit.startswith("PUT ")]
+    assert puts == ["PUT /cgi-bin/DAL?oid=wlan&sessionkey=k1", "PUT /cgi-bin/DAL?oid=wlan"]
+    assert modem.csrf_tokens[-1] == "k1"
+    api.close_router(router)
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
